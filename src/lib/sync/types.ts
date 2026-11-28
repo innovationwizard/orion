@@ -17,6 +17,8 @@ export interface ParsedUnitStatus {
   unitNumber: string;
   status: RvUnitStatus;
   priceList: number | null;
+  /** "Aproximacion - FHA" when that header is on the sheet. Null when it is not. */
+  aproximacionFha?: number | null;
   clientName: string | null;
   salespersonName: string | null;
   /** Benestare modelo, from the "TIPO" header. Absent for other projects. */

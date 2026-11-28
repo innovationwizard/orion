@@ -22,6 +22,13 @@ import {
   SYNC_TIMEOUT_MS,
   projectKeyFromFileKey,
 } from "./constants";
+
+/** Disponibilidad files that carry "Aproximacion - FHA" when the sheet has it. */
+const APROXIMACION_FHA_FILE_KEYS = new Set(["blt_disp", "b5_disp", "ben_disp", "se_disp"]);
+
+function aproximacionFhaMarker(fileKey: string): string {
+  return `${fileKey}#aproximacion_fha`;
+}
 import { getFileMetadata, downloadFile } from "./graph-client";
 import { parseDisponibilidad, parseVentasSheets, parseCesion } from "./excel-parser";
 
@@ -57,6 +64,9 @@ export async function runSync(
   // the checksum under the old code.
   const previousChecksums = await loadPreviousChecksums(supabase);
   const refusedMtimes = await loadRefusedDispMtimes(supabase);
+  for (const [key, value] of Object.entries(previousChecksums)) {
+    if (key.endsWith("#aproximacion_fha")) result.fileChecksums[key] = value;
+  }
 
   // Sort files: disponibilidad first, then ventas, then cesion
   const fileKeys = Object.keys(ONEDRIVE_FILES).sort((a, b) => {
@@ -111,9 +121,14 @@ export async function runSync(
 
       // Skip unchanged files. A refused disponibilidad parse is not unchanged:
       // its mtime was stored, and the sheet was not applied.
+      // A disponibilidad file that has not yet written aproximacion_fha for
+      // this mtime is downloaded once so the new column can be filled.
       const mtimeUnchanged = previousChecksums[fileKey] === meta.lastModifiedDateTime;
       const retryRefused = refusedMtimes[fileKey] === meta.lastModifiedDateTime;
-      if (mtimeUnchanged && !retryRefused) {
+      const fhaPending =
+        APROXIMACION_FHA_FILE_KEYS.has(fileKey) &&
+        previousChecksums[aproximacionFhaMarker(fileKey)] !== meta.lastModifiedDateTime;
+      if (mtimeUnchanged && !retryRefused && !fhaPending) {
         fileResult.skipped = true;
         fileResult.skipReason = "Unchanged since last sync";
         result.fileResults.push(fileResult);
@@ -147,6 +162,15 @@ export async function runSync(
         if (projectSlug) {
           const counts = await syncUnitStatuses(supabase, parsed, projectSlug, fileResult.errors);
           fileResult.unitsUpdated = counts.updated;
+        }
+        const headerRefused = parsed.length === 0 && fileResult.errors.length > 0;
+        const fhaFailed = fileResult.errors.some((err) => err.includes("aproximacion_fha"));
+        if (
+          APROXIMACION_FHA_FILE_KEYS.has(fileKey) &&
+          !headerRefused &&
+          !fhaFailed
+        ) {
+          result.fileChecksums[aproximacionFhaMarker(fileKey)] = meta.lastModifiedDateTime;
         }
       } else if (fileKey.endsWith("_ventas")) {
         const projectKey = projectKeyFromFileKey(fileKey);
@@ -303,10 +327,34 @@ async function syncUnitStatuses(
     return { updated: 0 };
   }
 
+  const unitIds = (dbUnits ?? []).map((u) => u.id as string);
+  const fhaById = new Map<string, number | string | null>();
+  let fhaKnown = false;
+  if (unitIds.length > 0) {
+    const { data: fhaRows, error: fhaErr } = await supabase
+      .from("rv_units")
+      .select("id, aproximacion_fha")
+      .in("id", unitIds);
+    if (fhaErr) {
+      errors.push(`aproximacion_fha fetch failed for ${projectSlug}: ${fhaErr.message}`);
+    } else {
+      fhaKnown = true;
+      for (const row of fhaRows ?? []) {
+        fhaById.set(row.id as string, row.aproximacion_fha as number | string | null);
+      }
+    }
+  }
+
   // Build lookup: "tower:unit" → DB row
   const dbMap = new Map<
     string,
-    { id: string; status: RvUnitStatus; price_list: number | null; unit_type: string | null }
+    {
+      id: string;
+      status: RvUnitStatus;
+      price_list: number | null;
+      unit_type: string | null;
+      aproximacion_fha: number | string | null;
+    }
   >();
   for (const u of dbUnits ?? []) {
     const key = `${u.tower_name}:${u.unit_number}`;
@@ -315,6 +363,7 @@ async function syncUnitStatuses(
       status: u.status,
       price_list: u.price_list,
       unit_type: u.unit_type,
+      aproximacion_fha: fhaById.get(u.id) ?? null,
     });
   }
 
@@ -335,6 +384,14 @@ async function syncUnitStatuses(
 
     if (parsed_unit.priceList != null && parsed_unit.priceList !== Number(db.price_list)) {
       changes.price_list = parsed_unit.priceList;
+    }
+
+    if (
+      fhaKnown &&
+      parsed_unit.aproximacionFha != null &&
+      parsed_unit.aproximacionFha !== Number(db.aproximacion_fha)
+    ) {
+      changes.aproximacion_fha = parsed_unit.aproximacionFha;
     }
 
     if (parsed_unit.unitType && parsed_unit.unitType !== db.unit_type) {

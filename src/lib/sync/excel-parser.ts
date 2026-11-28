@@ -22,6 +22,7 @@ import {
   SE_COLUMN_HEADER,
   DISP_COLUMNS,
   LIST_PRICE_HEADER,
+  APROXIMACION_FHA_HEADER,
   VENTAS_HEADER_MAP,
 } from "./constants";
 import { SALESPERSON_CANONICAL, SALESPERSON_EXCLUDE } from "./salesperson-map";
@@ -530,6 +531,63 @@ function resolveListPriceColumn(
   return priceCol;
 }
 
+/**
+ * Column headed "Aproximacion - FHA", or null when that header is not on the sheet.
+ * Does not choose the list-price column. A missing header is not an error
+ * unless `required` (Boulevard 5). A distant repeat is dropped when the
+ * nearer title is at least BEN_REPEAT_GAP further from `anchorCol`.
+ */
+function resolveAproximacionFhaColumn(
+  ws: XLSX.WorkSheet,
+  sheetLabel: string,
+  errors: string[],
+  anchorCol: number,
+  required: boolean,
+  onlyRow?: number,
+): number | null {
+  let hits = findHeaderSpans(ws, APROXIMACION_FHA_HEADER).filter(
+    (hit) => onlyRow == null || hit.row === onlyRow,
+  );
+  if (hits.length === 0) {
+    if (required) {
+      errors.push(
+        `${sheetLabel}: header "${APROXIMACION_FHA_HEADER}" not found — aproximacion_fha was not read.`,
+      );
+    }
+    return null;
+  }
+  if (hits.length > 1) {
+    const chosen = chooseSpacedHit(hits, anchorCol);
+    if (chosen == null) {
+      const where = hits.map((hit) => XLSX.utils.encode_col(hit.startCol)).join(", ");
+      errors.push(
+        `${sheetLabel}: header "${APROXIMACION_FHA_HEADER}" matched columns ${where} — refusing to guess, aproximacion_fha left unchanged.`,
+      );
+      return null;
+    }
+    hits = [chosen];
+  }
+
+  const hit = hits[0];
+  if (hit.endCol === hit.startCol) return hit.startCol;
+
+  const range = XLSX.utils.decode_range(ws["!ref"] ?? "A1");
+  for (let c = hit.startCol; c <= hit.endCol; c++) {
+    for (let r = hit.row + 1; r <= range.e.r; r++) {
+      const amount = safeFloat(cellVal(ws, r, c));
+      if (amount != null && amount >= LIST_PRICE_MIN) return c;
+    }
+  }
+  if (required) {
+    errors.push(
+      `${sheetLabel}: header "${APROXIMACION_FHA_HEADER}" spans ` +
+        `${XLSX.utils.encode_col(hit.startCol)}:${XLSX.utils.encode_col(hit.endCol)} ` +
+        `but none of those columns hold an amount — aproximacion_fha was not read.`,
+    );
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Disponibilidad parsers — project-specific
 // ---------------------------------------------------------------------------
@@ -625,6 +683,9 @@ function readBltSheet(
       unitNumber: String(unitNum),
       status,
       priceList: price,
+      // Same resolved "Aproximacion - FHA" cell as price_list. The list-price
+      // column choice above is unchanged.
+      aproximacionFha: price,
       clientName: null,
       salespersonName: null,
       unitType,
@@ -724,6 +785,10 @@ export function parseDispB5(buffer: ArrayBuffer, errors: string[] = []): ParsedU
           unitHit.startCol,
         );
   const priceCol = resolveListPriceColumn(ws, LIST_PRICE_HEADER.b5, label, errors);
+  const fhaCol =
+    unitHit == null
+      ? null
+      : resolveAproximacionFhaColumn(ws, label, errors, unitHit.startCol, true);
 
   if (unitHit == null || statusHit == null) return results;
 
@@ -745,6 +810,7 @@ export function parseDispB5(buffer: ArrayBuffer, errors: string[] = []): ParsedU
     const asesor = normalizeSalesperson(cellStr(ws, r, cfg.asesorCol));
     const price = priceCol == null ? null : safeFloat(cellVal(ws, r, priceCol));
     const unitType = modeloHit ? cellStr(ws, r, modeloHit.startCol) : null;
+    const aproximacionFha = fhaCol == null ? null : safeFloat(cellVal(ws, r, fhaCol));
 
     results.push({
       projectSlug: "boulevard-5",
@@ -752,6 +818,7 @@ export function parseDispB5(buffer: ArrayBuffer, errors: string[] = []): ParsedU
       unitNumber: String(unitNum),
       status,
       priceList: price,
+      aproximacionFha,
       clientName: client && client.length >= 3 ? client : null,
       salespersonName: asesor,
       unitType,
@@ -784,6 +851,32 @@ function ceUnitIdentity(raw: unknown): string | null {
   return readCeUnitId(raw) ?? text;
 }
 
+/**
+ * The two Número columns that sit next to each other are the inventory ids.
+ * A second pair farther right is a copy of that block. More than two columns
+ * within the near gap is still ambiguous.
+ */
+function partitionCeNumeroColumns(hits: HeaderSpan[]): {
+  near: HeaderSpan[];
+  far: HeaderSpan[];
+} {
+  const sorted = [...hits].sort((a, b) => a.startCol - b.startCol);
+  const near: HeaderSpan[] = [];
+  const far: HeaderSpan[] = [];
+  for (const hit of sorted) {
+    if (near.length === 0) {
+      near.push(hit);
+      continue;
+    }
+    const nearest = Math.min(
+      ...near.map((kept) => Math.abs(hit.startCol - kept.startCol)),
+    );
+    if (nearest < BEN_REPEAT_GAP) near.push(hit);
+    else far.push(hit);
+  }
+  return { near, far };
+}
+
 /** Parse CE Disponibilidad — "Disponibilidad" sheet. One tower. */
 export function parseDispCe(buffer: ArrayBuffer, errors: string[] = []): ParsedUnitStatus[] {
   const wb = XLSX.read(buffer, { type: "array" });
@@ -796,21 +889,55 @@ export function parseDispCe(buffer: ArrayBuffer, errors: string[] = []): ParsedU
   const range = XLSX.utils.decode_range(ws["!ref"] ?? "A1");
   const unitHits = resolveHeaderColumns(ws, CE_COLUMN_HEADER.unit, label, errors);
   const statusHit = resolveHeaderColumn(ws, CE_COLUMN_HEADER.status, label, errors);
-  const modeloHit = resolveHeaderColumn(ws, CE_COLUMN_HEADER.modelo, label, errors);
-  const priceCol = resolveListPriceColumn(ws, LIST_PRICE_HEADER.ce, label, errors);
 
   if (unitHits.length === 0 || statusHit == null) return results;
 
-  const headerRows = [statusHit.row, ...unitHits.map((hit) => hit.row)];
+  const { near, far } = partitionCeNumeroColumns(unitHits);
+  if (near.length > 2) {
+    const where = near.map((hit) => XLSX.utils.encode_col(hit.startCol)).join(", ");
+    errors.push(
+      `${label}: header "${CE_COLUMN_HEADER.unit}" matched columns ${where} — refusing to guess.`,
+    );
+    return results;
+  }
+  if (far.length > 0) {
+    console.info(
+      `[sync:parser] ${label}: "${CE_COLUMN_HEADER.unit}" kept ` +
+        `${near.map((hit) => XLSX.utils.encode_col(hit.startCol)).join(", ")}, ignored ` +
+        far.map((hit) => XLSX.utils.encode_col(hit.startCol)).join(", "),
+    );
+  }
+
+  // Tipo and Precio FINAL repeat in the right-hand block. The inventory
+  // column is the one nearer the Número pair. Two hits a few columns apart
+  // stay unresolved.
+  const anchorCol = near[0].startCol;
+  const modeloHit = resolveInventoryColumn(
+    ws,
+    CE_COLUMN_HEADER.modelo,
+    label,
+    errors,
+    anchorCol,
+  );
+  const priceCol = resolveListPriceColumn(
+    ws,
+    LIST_PRICE_HEADER.ce,
+    label,
+    errors,
+    undefined,
+    anchorCol,
+  );
+
+  const headerRows = [statusHit.row, ...near.map((hit) => hit.row)];
   if (modeloHit) headerRows.push(modeloHit.row);
   const dataStart = Math.max(...headerRows) + 1;
 
   for (let r = dataStart; r <= range.e.r; r++) {
-    const identities = unitHits.map((hit) => ceUnitIdentity(cellVal(ws, r, hit.startCol)));
+    const identities = near.map((hit) => ceUnitIdentity(cellVal(ws, r, hit.startCol)));
     const present = identities.filter((id): id is string => id != null);
     if (present.length === 0) continue;
     if (!present.every((id) => id === present[0])) {
-      const shown = unitHits
+      const shown = near
         .map((hit) => {
           const raw = cellStr(ws, r, hit.startCol);
           return raw == null ? null : `${XLSX.utils.encode_col(hit.startCol)}="${raw}"`;
@@ -891,6 +1018,14 @@ export function parseDispBen(buffer: ArrayBuffer, errors: string[] = []): Parsed
     unitHit.row,
     unitHit.startCol,
   );
+  const fhaCol = resolveAproximacionFhaColumn(
+    ws,
+    label,
+    errors,
+    unitHit.startCol,
+    false,
+    unitHit.row,
+  );
 
   // Without these, a positional guess could sell or release the wrong unit.
   // "ESTADO" is not a stand-in for "Estatus".
@@ -919,6 +1054,7 @@ export function parseDispBen(buffer: ArrayBuffer, errors: string[] = []): Parsed
     const asesor = normalizeSalesperson(cellStr(ws, r, cfg.asesorCol));
     const price = priceCol == null ? null : safeFloat(cellVal(ws, r, priceCol));
     const unitType = modeloHit ? cellStr(ws, r, modeloHit.startCol) : null;
+    const aproximacionFha = fhaCol == null ? null : safeFloat(cellVal(ws, r, fhaCol));
 
     results.push({
       projectSlug: "benestare",
@@ -926,6 +1062,7 @@ export function parseDispBen(buffer: ArrayBuffer, errors: string[] = []): Parsed
       unitNumber: String(unitNum),
       status,
       priceList: price,
+      aproximacionFha,
       clientName: client && client.length >= 3 ? client : null,
       salespersonName: asesor,
       unitType,
@@ -950,6 +1087,10 @@ export function parseDispSe(buffer: ArrayBuffer, errors: string[] = []): ParsedU
   const modeloHit = resolveHeaderColumn(ws, SE_COLUMN_HEADER.modelo, label, errors);
   // "PRECIO TOTAL", not "Precio sin impuestos". The amount is USD.
   const priceCol = resolveListPriceColumn(ws, LIST_PRICE_HEADER.se, label, errors);
+  const fhaCol =
+    unitHit == null
+      ? null
+      : resolveAproximacionFhaColumn(ws, label, errors, unitHit.startCol, false);
 
   if (unitHit == null || statusHit == null) return results;
 
@@ -969,6 +1110,7 @@ export function parseDispSe(buffer: ArrayBuffer, errors: string[] = []): ParsedU
     if (status == null) continue;
     const price = priceCol == null ? null : safeFloat(cellVal(ws, r, priceCol));
     const unitType = modeloHit ? cellStr(ws, r, modeloHit.startCol) : null;
+    const aproximacionFha = fhaCol == null ? null : safeFloat(cellVal(ws, r, fhaCol));
 
     results.push({
       projectSlug: "santa-elena",
@@ -976,6 +1118,7 @@ export function parseDispSe(buffer: ArrayBuffer, errors: string[] = []): ParsedU
       unitNumber,
       status,
       priceList: price,
+      aproximacionFha,
       clientName: null,
       salespersonName: null,
       unitType,

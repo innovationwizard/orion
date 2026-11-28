@@ -116,6 +116,14 @@ export const LIST_PRICE_HEADER = {
 } as const;
 
 /**
+ * Optional disponibilidad amount, matched the same way as the list-price
+ * titles. Boulevard 5 keeps it in column U of "Matriz Precios A".
+ * Bosque Las Tapias uses this same title for its list price.
+ * When the header is absent, rv_units.aproximacion_fha stays null.
+ */
+export const APROXIMACION_FHA_HEADER = "Aproximacion - FHA";
+
+/**
  * Benestare columns, matched by header text.
  * Status is "Estatus" on its own header row (PCV, Disponible, Liberado).
  * "ESTADO" is a different column and is not the unit status.
@@ -157,8 +165,11 @@ export const B5_COLUMN_HEADER = {
 
 /**
  * Casa Elisa columns. There is no tower column — the project has one tower.
- * Two columns are headed "Número". They hold the same id now; a row whose
- * two values differ is skipped.
+ * Two nearby columns are headed "Número": the two historical nomenclatures.
+ * They must agree; a row where they differ is skipped. The same Número / Tipo
+ * pair is repeated about fifty columns to the right and is not inventory.
+ * List price is the "Precio FINAL" nearer those Número columns. A second
+ * "Precio FINAL" further right is a repeated title.
  */
 export const CE_COLUMN_HEADER = {
   unit: "Número",
