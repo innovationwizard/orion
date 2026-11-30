@@ -369,16 +369,23 @@ function StatCard({
 // ---------------------------------------------------------------------------
 // KPI breakdown — the rows behind each card
 //
-// The five numbers are not the same kind of thing. The modal for a card lists
+// The numbers are not the same kind of thing. The modal for a card lists
 // exactly the rows that produce its number, so the two cannot drift:
 //   hitos        — one row per cita
-//   completadas  — one row per entrega whose two hitos are both COMPLETADA
+//   escrituras   — one row per entrega whose escrituración is COMPLETADA
+//   llaves       — one row per entrega whose entrega de llaves is COMPLETADA
 //   confirmadas  — one row per visit slot that has a CONFIRMADA cita
 //   programadas  — one row per visit slot that has a PROGRAMADA cita
 //   atencion     — one row per cita that is cancelled, or rescheduled and open
 // ---------------------------------------------------------------------------
 
-type KpiId = "hitos" | "completadas" | "confirmadas" | "programadas" | "atencion";
+type KpiId =
+  | "hitos"
+  | "escrituras"
+  | "llaves"
+  | "confirmadas"
+  | "programadas"
+  | "atencion";
 
 interface KpiRow {
   key: string;
@@ -397,10 +404,13 @@ const KPI_DETALLE: Record<KpiId, { titulo: string; detalle: string }> = {
     detalle:
       "Cada fila es un hito. Una unidad con escrituración y entrega de llaves aparece dos veces.",
   },
-  completadas: {
-    titulo: "Entregas completadas",
-    detalle:
-      "Cada fila es una unidad con la escrituración y la entrega de llaves ya completadas.",
+  escrituras: {
+    titulo: "Escrituras completadas",
+    detalle: "Cada fila es una unidad cuya escrituración ya está completada.",
+  },
+  llaves: {
+    titulo: "Llaves completadas",
+    detalle: "Cada fila es una unidad cuya entrega de llaves ya está completada.",
   },
   confirmadas: {
     titulo: "Confirmadas",
@@ -420,7 +430,8 @@ const KPI_DETALLE: Record<KpiId, { titulo: string; detalle: string }> = {
 
 const KPI_ORDER: { id: KpiId; accent: boolean }[] = [
   { id: "hitos", accent: false },
-  { id: "completadas", accent: false },
+  { id: "escrituras", accent: false },
+  { id: "llaves", accent: false },
   { id: "confirmadas", accent: true },
   { id: "programadas", accent: false },
   { id: "atencion", accent: false },
@@ -473,6 +484,17 @@ function motivoAtencion(cita: EntregaCitaFull): string {
   return partes.join(" · ");
 }
 
+function filasHitoCompletado(
+  filtered: EntregaCitaFull[],
+  milestone: EntregaMilestone,
+  porEntrega: Map<string, EntregaCitaFull[]>,
+): KpiRow[] {
+  return filtered
+    .filter((c) => c.milestone === milestone && c.estado === "COMPLETADA")
+    .sort(cmpCita)
+    .map((c) => kpiRow(c.cita_id, c, [c], porEntrega, null));
+}
+
 function filasPorEstado(
   filtered: EntregaCitaFull[],
   estado: EntregaEstado,
@@ -505,24 +527,6 @@ function filasKpi(filtered: EntregaCitaFull[], all: EntregaCitaFull[]): Record<K
     .sort(cmpCita)
     .map((c) => kpiRow(c.cita_id, c, [c], porEntrega, null));
 
-  const completadas: KpiRow[] = [];
-  const hechas = new Map<string, EntregaCitaFull[]>();
-  for (const c of filtered) {
-    if (c.estado !== "COMPLETADA") continue;
-    const list = hechas.get(c.entrega_id);
-    if (list) list.push(c);
-    else hechas.set(c.entrega_id, [c]);
-  }
-  for (const [entregaId, list] of hechas) {
-    const have = new Set(list.map((c) => c.milestone));
-    if (!MILESTONES.every((m) => have.has(m))) continue;
-    list.sort((a, b) => milestoneOrder(a.milestone) - milestoneOrder(b.milestone));
-    completadas.push(kpiRow(entregaId, list[0], list, porEntrega, null));
-  }
-  completadas.sort((a, b) =>
-    cmpCita(a.escritura ?? a.anchor, b.escritura ?? b.anchor),
-  );
-
   const atencion = filtered
     .filter(
       (c) => c.estado === "CANCELADA" || (c.reprogramaciones > 0 && c.estado !== "COMPLETADA"),
@@ -532,7 +536,8 @@ function filasKpi(filtered: EntregaCitaFull[], all: EntregaCitaFull[]): Record<K
 
   return {
     hitos,
-    completadas,
+    escrituras: filasHitoCompletado(filtered, "ESCRITURA", porEntrega),
+    llaves: filasHitoCompletado(filtered, "LLAVES", porEntrega),
     confirmadas: filasPorEstado(filtered, "CONFIRMADA", porEntrega),
     programadas: filasPorEstado(filtered, "PROGRAMADA", porEntrega),
     atencion,
@@ -1572,10 +1577,6 @@ function KpiModal({
     filters.q.trim() !== "" || filters.milestone !== "" || filters.estado !== "";
   const consulta = q.trim().toLowerCase();
   const visible = consulta === "" ? rows : rows.filter((row) => textoFila(row).includes(consulta));
-  const completadasVaciasPorFiltro =
-    kpi === "completadas" &&
-    rows.length === 0 &&
-    (filters.milestone !== "" || (filters.estado !== "" && filters.estado !== "COMPLETADA"));
 
   return (
     <ModalShell
@@ -1588,13 +1589,6 @@ function KpiModal({
       onClose={onClose}
     >
       <style>{`.entrega-kpi-row:hover { background: rgba(255,255,255,0.045); }`}</style>
-
-      {completadasVaciasPorFiltro && (
-        <p style={{ fontSize: 12.5, color: "#ffd79a", lineHeight: 1.5, margin: "0 0 12px" }}>
-          Esta tarjeta cuenta una unidad solo cuando la escrituración y la entrega de llaves están
-          completadas. El filtro actual quita uno de los dos hitos, y la cuenta queda en cero.
-        </p>
-      )}
 
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
         {rows.length > 0 && (
@@ -1646,13 +1640,11 @@ function KpiModal({
 
       <div style={{ overflow: "auto", maxHeight: "max(180px, min(560px, calc(88vh - 220px)))", marginTop: 12 }}>
         {visible.length === 0 ? (
-          completadasVaciasPorFiltro ? null : (
-            <p style={{ fontSize: 13, color: "rgba(255,255,255,0.55)", margin: "8px 0 0" }}>
-              {rows.length === 0
-                ? "Ninguna fila con los filtros actuales."
-                : "Ninguna fila coincide con la búsqueda."}
-            </p>
-          )
+          <p style={{ fontSize: 13, color: "rgba(255,255,255,0.55)", margin: "8px 0 0" }}>
+            {rows.length === 0
+              ? "Ninguna fila con los filtros actuales."
+              : "Ninguna fila coincide con la búsqueda."}
+          </p>
         ) : (
           <table
             aria-label={meta.titulo}
