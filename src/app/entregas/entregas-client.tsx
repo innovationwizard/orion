@@ -377,6 +377,7 @@ function StatCard({
 //   confirmadas  — one row per visit slot that has a CONFIRMADA cita
 //   programadas  — one row per visit slot that has a PROGRAMADA cita
 //   atencion     — one row per cita that is cancelled, or rescheduled and open
+//   pendientes   — escrituras completadas whose entrega de llaves is not
 // ---------------------------------------------------------------------------
 
 type KpiId =
@@ -385,7 +386,8 @@ type KpiId =
   | "llaves"
   | "confirmadas"
   | "programadas"
-  | "atencion";
+  | "atencion"
+  | "pendientes";
 
 interface KpiRow {
   key: string;
@@ -426,6 +428,11 @@ const KPI_DETALLE: Record<KpiId, { titulo: string; detalle: string }> = {
     titulo: "Requieren atención",
     detalle: "Cada fila es un hito cancelado, o reprogramado que todavía no se completa.",
   },
+  pendientes: {
+    titulo: "Pendientes Entrega Física",
+    detalle:
+      "Cada fila es una unidad con la escrituración completada y la entrega de llaves todavía pendiente.",
+  },
 };
 
 const KPI_ORDER: { id: KpiId; accent: boolean }[] = [
@@ -435,6 +442,7 @@ const KPI_ORDER: { id: KpiId; accent: boolean }[] = [
   { id: "confirmadas", accent: true },
   { id: "programadas", accent: false },
   { id: "atencion", accent: false },
+  { id: "pendientes", accent: false },
 ];
 
 function cmpCita(a: EntregaCitaFull, b: EntregaCitaFull): number {
@@ -495,6 +503,23 @@ function filasHitoCompletado(
     .map((c) => kpiRow(c.cita_id, c, [c], porEntrega, null));
 }
 
+/**
+ * Escrituras completadas whose keys are not completed. The llaves estado comes
+ * from the full board, so a filter that hides the keys cita does not turn a
+ * delivered unit into a pending one. The escritura still has to pass the filter.
+ */
+function filasPendientesEntregaFisica(
+  filtered: EntregaCitaFull[],
+  porEntrega: Map<string, EntregaCitaFull[]>,
+): KpiRow[] {
+  return filasHitoCompletado(filtered, "ESCRITURA", porEntrega).filter((row) => {
+    const llaves = porEntrega
+      .get(row.anchor.entrega_id)
+      ?.find((c) => c.milestone === "LLAVES");
+    return llaves?.estado !== "COMPLETADA";
+  });
+}
+
 function filasPorEstado(
   filtered: EntregaCitaFull[],
   estado: EntregaEstado,
@@ -518,7 +543,9 @@ function filasPorEstado(
 /**
  * Rows behind each KPI. `all` supplies the other hito of a unit when the board
  * filter hid it, so every row can still show both event dates. Membership —
- * and therefore the number on the card — comes only from `filtered`.
+ * and therefore the number on the card — comes only from `filtered`. Pendientes
+ * Entrega Física also drops a unit whose llaves cita, read from `all`, is
+ * already COMPLETADA.
  */
 function filasKpi(filtered: EntregaCitaFull[], all: EntregaCitaFull[]): Record<KpiId, KpiRow[]> {
   const porEntrega = citasPorEntrega(all);
@@ -541,6 +568,7 @@ function filasKpi(filtered: EntregaCitaFull[], all: EntregaCitaFull[]): Record<K
     confirmadas: filasPorEstado(filtered, "CONFIRMADA", porEntrega),
     programadas: filasPorEstado(filtered, "PROGRAMADA", porEntrega),
     atencion,
+    pendientes: filasPendientesEntregaFisica(filtered, porEntrega),
   };
 }
 
