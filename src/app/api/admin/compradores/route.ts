@@ -5,6 +5,7 @@ import {
   isMissingBuyerReconcileSchema,
   matchActiveSalesperson,
 } from "@/lib/sync/buyer-reconcile";
+import { classifyBuyerCase } from "@/lib/sync/buyer-sections";
 
 /**
  * GET /api/admin/compradores
@@ -82,6 +83,7 @@ export async function GET() {
       deposit_date: reserva?.deposit_date ?? null,
       asesor_resuelto_id: asesorHoja?.id ?? null,
       asesor_resuelto_nombre: asesorHoja?.full_name ?? null,
+      seccion: classifyBuyerCase(row.titular_name, row.sheet_buyer),
     };
   });
 

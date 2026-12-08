@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import SiteNav from "@/components/site-nav";
+import { BUYER_SECTIONS, type BuyerSectionId } from "@/lib/sync/buyer-sections";
 
 type Discrepancia = {
   id: string;
@@ -18,6 +19,7 @@ type Discrepancia = {
   deposit_date: string | null;
   asesor_resuelto_id: string | null;
   asesor_resuelto_nombre: string | null;
+  seccion: BuyerSectionId;
 };
 
 type Resolution = "cesion" | "reemplazo";
@@ -93,8 +95,12 @@ export function CompradoresClient() {
       <div>
         <h1 style={{ fontSize: "1.5rem", fontWeight: 700, marginBottom: "0.35rem" }}>Compradores</h1>
         <p style={{ color: "#475569", marginTop: 0, maxWidth: 720 }}>
-          La hoja de disponibilidad de Boulevard 5 vendió estas unidades a un comprador distinto
-          del titular de la reserva confirmada. Elija si el negocio continúa o si la venta anterior se cierra.
+          {loading
+            ? "Los casos abiertos de Boulevard 5 se agrupan en cuatro tipos."
+            : rows.length === 1
+              ? "Hay 1 caso abierto en Boulevard 5, agrupado abajo."
+              : `Hay ${rows.length} casos abiertos en Boulevard 5, agrupados abajo.`}
+          {" "}Cesión y reemplazo solo aplican cuando el comprador de la hoja es otra persona.
         </p>
 
         {error && (
@@ -105,94 +111,136 @@ export function CompradoresClient() {
 
         {loading ? (
           <p style={{ color: "#64748b" }}>Cargando...</p>
-        ) : rows.length === 0 && !error ? (
-          <p style={{ color: "#64748b" }}>No hay compradores en conflicto.</p>
         ) : (
-          <div style={{ display: "grid", gap: "1rem" }}>
-            {rows.map((row) => {
-              const chosen = pending?.id === row.id ? pending.resolution : null;
-              const saving = savingId === row.id;
-              const deposit = formatGtq(row.deposit_amount);
-              const titular = row.titular_name ?? "sin titular";
-              const asesorReserva = row.reserva_asesor ?? "sin asesor";
-              const asesorHoja = row.asesor_resuelto_nombre ?? row.sheet_asesor ?? "sin asesor en la hoja";
+          <div style={{ display: "grid", gap: "2rem" }}>
+            {BUYER_SECTIONS.map((section) => {
+              const items = rows
+                .filter((row) => row.seccion === section.id)
+                .sort((a, b) => a.unit_number.localeCompare(b.unit_number, "es", { numeric: true }));
               return (
-                <article
-                  key={row.id}
-                  style={{
-                    border: "1px solid #e2e8f0",
-                    borderRadius: 12,
-                    padding: "1rem 1.1rem",
-                    background: "#fff",
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: "1.05rem" }}>Apto. {row.unit_number}</strong>
-                    <span style={{ color: "#64748b", fontSize: "0.85rem" }}>
-                      Hoja: {row.sheet_status} · {formatWhen(row.created_at)}
-                    </span>
+                <section key={section.id} style={{ display: "grid", gap: "0.75rem" }}>
+                  <div>
+                    <h2 style={{ fontSize: "1.15rem", fontWeight: 700, margin: "0 0 0.3rem" }}>
+                      {section.title}
+                      <span style={{ color: "#64748b", fontWeight: 600 }}> · {items.length}</span>
+                    </h2>
+                    <p style={{ color: "#475569", margin: 0, maxWidth: 720 }}>{section.explanation}</p>
                   </div>
-                  <p style={{ margin: "0.75rem 0 0.25rem" }}>
-                    Reserva confirmada: <strong>{titular}</strong>
-                    <span style={{ color: "#64748b" }}> · {asesorReserva} · {deposit}</span>
-                    {row.deposit_date ? <span style={{ color: "#64748b" }}> · {row.deposit_date}</span> : null}
-                  </p>
-                  <p style={{ margin: "0 0 0.9rem" }}>
-                    Hoja de disponibilidad: <strong>{row.sheet_buyer}</strong>
-                    <span style={{ color: "#64748b" }}> · {asesorHoja} · columna {row.source_column}</span>
-                  </p>
-
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => setPending({ id: row.id, resolution: "cesion" })}
-                      style={buttonStyle(chosen === "cesion")}
-                    >
-                      Cesión
-                    </button>
-                    <button
-                      type="button"
-                      disabled={saving || !row.asesor_resuelto_id}
-                      onClick={() => setPending({ id: row.id, resolution: "reemplazo" })}
-                      style={buttonStyle(chosen === "reemplazo")}
-                    >
-                      Reemplazo
-                    </button>
-                  </div>
-
-                  {!row.asesor_resuelto_id && (
-                    <p style={{ color: "#9a3412", fontSize: "0.85rem", marginBottom: 0 }}>
-                      El reemplazo está detenido: no hay un asesor activo para &quot;{row.sheet_asesor ?? "la hoja"}&quot;.
-                      La cesión sí se puede registrar, con {asesorReserva}.
-                    </p>
+                  {items.length === 0 ? (
+                    <p style={{ color: "#64748b", margin: 0 }}>Ninguno.</p>
+                  ) : (
+                    items.map((row) => (
+                      <CaseCard
+                        key={row.id}
+                        row={row}
+                        chosen={pending?.id === row.id ? pending.resolution : null}
+                        saving={savingId === row.id}
+                        onChoose={(resolution) => setPending({ id: row.id, resolution })}
+                        onConfirm={() => void confirm(row)}
+                        onCancel={() => setPending(null)}
+                      />
+                    ))
                   )}
-
-                  {chosen === "cesion" && (
-                    <ConfirmBlock
-                      saving={saving}
-                      text={`La venta continúa. Se cierra la reserva de ${titular} como cesión y se abre una reserva confirmada para ${row.sheet_buyer}. Se trasladan ${deposit} y el asesor ${asesorReserva}.`}
-                      label="Confirmar cesión"
-                      onConfirm={() => void confirm(row)}
-                      onCancel={() => setPending(null)}
-                    />
-                  )}
-                  {chosen === "reemplazo" && (
-                    <ConfirmBlock
-                      saving={saving}
-                      text={`La venta anterior se desiste sin traslado. Se abre una reserva confirmada para ${row.sheet_buyer} con ${asesorHoja}. El enganche de ${titular} no pasa.`}
-                      label="Confirmar reemplazo"
-                      onConfirm={() => void confirm(row)}
-                      onCancel={() => setPending(null)}
-                    />
-                  )}
-                </article>
+                </section>
               );
             })}
           </div>
         )}
       </div>
     </div>
+  );
+}
+
+function CaseCard({
+  row,
+  chosen,
+  saving,
+  onChoose,
+  onConfirm,
+  onCancel,
+}: {
+  row: Discrepancia;
+  chosen: Resolution | null;
+  saving: boolean;
+  onChoose: (resolution: Resolution) => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const deposit = formatGtq(row.deposit_amount);
+  const titular = row.titular_name ?? "sin titular";
+  const asesorReserva = row.reserva_asesor ?? "sin asesor";
+  const asesorHoja = row.asesor_resuelto_nombre ?? row.sheet_asesor ?? "sin asesor en la hoja";
+  const actionable = row.seccion === "otra_persona";
+
+  return (
+    <article
+      style={{
+        border: "1px solid #e2e8f0",
+        borderRadius: 12,
+        padding: "1rem 1.1rem",
+        background: "#fff",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <strong style={{ fontSize: "1.05rem" }}>Apto. {row.unit_number}</strong>
+        <span style={{ color: "#64748b", fontSize: "0.85rem" }}>
+          Hoja: {row.sheet_status} · {formatWhen(row.created_at)}
+        </span>
+      </div>
+      <p style={{ margin: "0.75rem 0 0.25rem" }}>
+        Reserva confirmada: <strong>{titular}</strong>
+        <span style={{ color: "#64748b" }}> · {asesorReserva} · {deposit}</span>
+        {row.deposit_date ? <span style={{ color: "#64748b" }}> · {row.deposit_date}</span> : null}
+      </p>
+      <p style={{ margin: actionable ? "0 0 0.9rem" : 0 }}>
+        Hoja de disponibilidad: <strong>{row.sheet_buyer}</strong>
+        <span style={{ color: "#64748b" }}> · {asesorHoja} · columna {row.source_column}</span>
+      </p>
+
+      {actionable && (
+        <>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="button" disabled={saving} onClick={() => onChoose("cesion")} style={buttonStyle(chosen === "cesion")}>
+              Cesión
+            </button>
+            <button
+              type="button"
+              disabled={saving || !row.asesor_resuelto_id}
+              onClick={() => onChoose("reemplazo")}
+              style={buttonStyle(chosen === "reemplazo")}
+            >
+              Reemplazo
+            </button>
+          </div>
+
+          {!row.asesor_resuelto_id && (
+            <p style={{ color: "#9a3412", fontSize: "0.85rem", marginBottom: 0 }}>
+              El reemplazo está detenido: no hay un asesor activo para &quot;{row.sheet_asesor ?? "la hoja"}&quot;.
+              La cesión sí se puede registrar, con {asesorReserva}.
+            </p>
+          )}
+
+          {chosen === "cesion" && (
+            <ConfirmBlock
+              saving={saving}
+              text={`La venta continúa. Se cierra la reserva de ${titular} como cesión y se abre una reserva confirmada para ${row.sheet_buyer}. Se trasladan ${deposit} y el asesor ${asesorReserva}.`}
+              label="Confirmar cesión"
+              onConfirm={onConfirm}
+              onCancel={onCancel}
+            />
+          )}
+          {chosen === "reemplazo" && (
+            <ConfirmBlock
+              saving={saving}
+              text={`La venta anterior se desiste sin traslado. Se abre una reserva confirmada para ${row.sheet_buyer} con ${asesorHoja}. El enganche de ${titular} no pasa.`}
+              label="Confirmar reemplazo"
+              onConfirm={onConfirm}
+              onCancel={onCancel}
+            />
+          )}
+        </>
+      )}
+    </article>
   );
 }
 
