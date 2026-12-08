@@ -12,6 +12,7 @@ const NON_VENTAS_LINKS: (NavLink | "divider")[] = [
   "divider",
   { href: "/disponibilidad", label: "Disponibilidad" },
   { href: "/admin/reservas", label: "Reservas", roles: ADMIN_ROLES },
+  { href: "/admin/compradores", label: "Compradores", roles: ADMIN_ROLES },
   { href: "/admin/operaciones", label: "Operaciones", roles: ADMIN_ROLES },
   { href: "/cotizador", label: "Cotizador" },
   { href: "/integracion", label: "Integracion", roles: ADMIN_ROLES },

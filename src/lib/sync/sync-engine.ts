@@ -9,7 +9,10 @@
  * Change detection: compares file lastModifiedDateTime against previous run.
  * Only downloads and parses changed files.
  *
- * Conflict rule: Excel wins (overwrite), including units currently in SOFT_HOLD.
+ * Conflict rule: Excel wins for unit status and price, including units currently
+ * in SOFT_HOLD. On Boulevard 5 the confirmed buyer does not follow the sheet.
+ * A free unit closes its confirmed reservation in the same transaction as the
+ * status change. A sold unit with a different buyer is queued for Torre de Control.
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -31,6 +34,13 @@ function aproximacionFhaMarker(fileKey: string): string {
 }
 import { getFileMetadata, downloadFile } from "./graph-client";
 import { parseDisponibilidad, parseVentasSheets, parseCesion } from "./excel-parser";
+import {
+  blockGenericStatusWrite,
+  loadBuyerReconcileContext,
+  observeSoldBuyer,
+  releaseConfirmedReservation,
+  sheetFreesUnit,
+} from "./buyer-reconcile";
 
 // ---------------------------------------------------------------------------
 // Main entry point
@@ -65,7 +75,9 @@ export async function runSync(
   const previousChecksums = await loadPreviousChecksums(supabase);
   const refusedMtimes = await loadRefusedDispMtimes(supabase);
   for (const [key, value] of Object.entries(previousChecksums)) {
-    if (key.endsWith("#aproximacion_fha")) result.fileChecksums[key] = value;
+    if (key.endsWith("#aproximacion_fha") || key.endsWith("#buyer_reconcile")) {
+      result.fileChecksums[key] = value;
+    }
   }
 
   // Sort files: disponibilidad first, then ventas, then cesion
@@ -128,7 +140,12 @@ export async function runSync(
       const fhaPending =
         APROXIMACION_FHA_FILE_KEYS.has(fileKey) &&
         previousChecksums[aproximacionFhaMarker(fileKey)] !== meta.lastModifiedDateTime;
-      if (mtimeUnchanged && !retryRefused && !fhaPending) {
+      // One re-read after this rule ships, so the current sheet opens the queue
+      // without waiting for somebody to resave the workbook.
+      const buyerPending =
+        fileKey === "b5_disp" &&
+        previousChecksums[`${fileKey}#buyer_reconcile`] !== meta.lastModifiedDateTime;
+      if (mtimeUnchanged && !retryRefused && !fhaPending && !buyerPending) {
         fileResult.skipped = true;
         fileResult.skipReason = "Unchanged since last sync";
         result.fileResults.push(fileResult);
@@ -160,8 +177,15 @@ export async function runSync(
         const projectKey = projectKeyFromFileKey(fileKey);
         const projectSlug = FILE_KEY_TO_PROJECT_SLUG[projectKey];
         if (projectSlug) {
-          const counts = await syncUnitStatuses(supabase, parsed, projectSlug, fileResult.errors);
+          const counts = await syncUnitStatuses(supabase, parsed, projectSlug, fileResult.errors, {
+            fileKey,
+            runId,
+          });
           fileResult.unitsUpdated = counts.updated;
+          const headerRefusedEarly = parsed.length === 0 && fileResult.errors.length > 0;
+          if (fileKey === "b5_disp" && !headerRefusedEarly && !counts.buyerReconcileFailed) {
+            result.fileChecksums[`${fileKey}#buyer_reconcile`] = meta.lastModifiedDateTime;
+          }
         }
         const headerRefused = parsed.length === 0 && fileResult.errors.length > 0;
         const fhaFailed = fileResult.errors.some((err) => err.includes("aproximacion_fha"));
@@ -313,18 +337,19 @@ async function syncUnitStatuses(
   parsed: ParsedUnitStatus[],
   projectSlug: string,
   errors: string[],
-): Promise<{ updated: number }> {
-  if (parsed.length === 0) return { updated: 0 };
+  source: { fileKey: string; runId: string },
+): Promise<{ updated: number; buyerReconcileFailed: boolean }> {
+  if (parsed.length === 0) return { updated: 0, buyerReconcileFailed: false };
 
   // Load current DB state for this project
   const { data: dbUnits, error: fetchErr } = await supabase
     .from("v_rv_units_full")
-    .select("id, unit_number, tower_name, status, price_list, unit_type")
+    .select("id, unit_number, tower_name, status, price_list, unit_type, project_id")
     .eq("project_slug", projectSlug);
 
   if (fetchErr) {
     errors.push(`DB fetch failed for ${projectSlug}: ${fetchErr.message}`);
-    return { updated: 0 };
+    return { updated: 0, buyerReconcileFailed: projectSlug === "boulevard-5" };
   }
 
   const unitIds = (dbUnits ?? []).map((u) => u.id as string);
@@ -350,6 +375,7 @@ async function syncUnitStatuses(
     string,
     {
       id: string;
+      project_id: string;
       status: RvUnitStatus;
       price_list: number | null;
       unit_type: string | null;
@@ -360,12 +386,22 @@ async function syncUnitStatuses(
     const key = `${u.tower_name}:${u.unit_number}`;
     dbMap.set(key, {
       id: u.id,
+      project_id: u.project_id,
       status: u.status,
       price_list: u.price_list,
       unit_type: u.unit_type,
       aproximacion_fha: fhaById.get(u.id) ?? null,
     });
   }
+
+  const reconcile = await loadBuyerReconcileContext(
+    supabase,
+    projectSlug,
+    [...dbMap.values()].map((unit) => unit.id),
+    errors,
+  );
+  const reservationsUnknown =
+    reconcile !== null && reconcile.failed && reconcile.activeByUnit.size === 0;
 
   let updated = 0;
 
@@ -374,9 +410,51 @@ async function syncUnitStatuses(
     const db = dbMap.get(key);
     if (!db) continue; // Unit not in DB — skip (don't create units from Disponibilidad)
 
+    const active = reconcile?.activeByUnit.get(db.id) ?? null;
+    const frees = sheetFreesUnit(projectSlug, parsed_unit.status);
+    let released = false;
+
+    if (
+      frees &&
+      active?.status === "CONFIRMED" &&
+      reconcile &&
+      !reconcile.schemaMissing &&
+      !reservationsUnknown
+    ) {
+      released = await releaseConfirmedReservation(
+        supabase,
+        reconcile,
+        {
+          unitId: db.id,
+          unitNumber: parsed_unit.unitNumber,
+          sheetLabel: parsed_unit.statusLabel ?? null,
+          fileKey: source.fileKey,
+          runId: source.runId,
+          changedBy: SYNC_CHANGED_BY,
+        },
+        errors,
+      );
+    }
+
+    if (frees && active?.status === "PENDING_REVIEW") {
+      errors.push(
+        `Unidad ${parsed_unit.unitNumber}: la hoja la marca libre y su reserva sigue en revisión. No se cambió el estado.`,
+      );
+    }
+
+    const holdStatus =
+      (reservationsUnknown && frees) ||
+      (reconcile !== null &&
+        blockGenericStatusWrite({
+          projectSlug,
+          nextStatus: parsed_unit.status,
+          active,
+          released,
+        }));
+
     const changes: Record<string, unknown> = {};
 
-    if (parsed_unit.status !== db.status) {
+    if (!holdStatus && !released && parsed_unit.status !== db.status) {
       changes.status = parsed_unit.status;
       changes.status_changed_at = new Date().toISOString();
       changes.status_detail = "Sync desde Excel OneDrive";
@@ -398,33 +476,58 @@ async function syncUnitStatuses(
       changes.unit_type = parsed_unit.unitType;
     }
 
-    if (Object.keys(changes).length === 0) continue;
+    let touched = released;
 
-    const { error: updateErr } = await supabase
-      .from("rv_units")
-      .update(changes)
-      .eq("id", db.id);
+    if (Object.keys(changes).length > 0) {
+      const { error: updateErr } = await supabase
+        .from("rv_units")
+        .update(changes)
+        .eq("id", db.id);
 
-    if (updateErr) {
-      errors.push(`Unit ${parsed_unit.unitNumber}: ${updateErr.message}`);
-      continue;
+      if (updateErr) {
+        errors.push(`Unit ${parsed_unit.unitNumber}: ${updateErr.message}`);
+      } else {
+        touched = true;
+        if (changes.status) {
+          await supabase.from("unit_status_log").insert({
+            unit_id: db.id,
+            old_status: db.status,
+            new_status: changes.status,
+            changed_by: SYNC_CHANGED_BY,
+            reason: `Sync automático — Excel: ${parsed_unit.statusLabel?.trim() || parsed_unit.status}`,
+          });
+        }
+      }
     }
 
-    // Log status change to unit_status_log
-    if (changes.status) {
-      await supabase.from("unit_status_log").insert({
-        unit_id: db.id,
-        old_status: db.status,
-        new_status: changes.status,
-        changed_by: SYNC_CHANGED_BY,
-        reason: `Sync automático — Excel: ${parsed_unit.status}`,
-      });
-    }
+    if (touched) updated++;
 
-    updated++;
+    if (
+      reconcile &&
+      parsed_unit.status === "SOLD" &&
+      parsed_unit.clientName &&
+      active
+    ) {
+      await observeSoldBuyer(
+        supabase,
+        reconcile,
+        {
+          projectId: db.project_id,
+          unitId: db.id,
+          unitNumber: parsed_unit.unitNumber,
+          reservation: active,
+          sheetBuyer: parsed_unit.clientName,
+          sheetAsesor: parsed_unit.salespersonName,
+          sheetStatus: parsed_unit.statusLabel?.trim() || parsed_unit.status,
+          fileKey: source.fileKey,
+          runId: source.runId,
+        },
+        errors,
+      );
+    }
   }
 
-  return { updated };
+  return { updated, buyerReconcileFailed: reconcile?.failed ?? false };
 }
 
 // ---------------------------------------------------------------------------

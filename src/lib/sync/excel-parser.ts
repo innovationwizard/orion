@@ -56,6 +56,15 @@ export function normalizeSalesperson(raw: string | null | undefined): string | n
   return SALESPERSON_CANONICAL[key] ?? cleaned;
 }
 
+/**
+ * Fold a person name for comparison: case, accents, and repeated spaces.
+ * "Suárez" and "Suarez" are the same observation. This does not merge records
+ * whose folded names differ.
+ */
+export function normalizePersonName(name: string): string {
+  return stripAccents(name).replace(/\s+/g, " ").trim().toLowerCase();
+}
+
 /** Clean a single client name. */
 export function normalizeClientName(raw: string): string {
   let name = raw.trim();
@@ -800,8 +809,9 @@ export function parseDispB5(buffer: ArrayBuffer, errors: string[] = []): ParsedU
     const unitNum = safeInt(cellVal(ws, r, unitHit.startCol));
     if (unitNum == null || unitNum < 100) continue;
 
+    const statusRaw = cellStr(ws, r, statusHit.startCol);
     const status = resolveStatus(
-      cellStr(ws, r, statusHit.startCol),
+      statusRaw,
       `B5 unit ${unitNum}, row ${r + 1}`,
       errors,
     );
@@ -817,6 +827,7 @@ export function parseDispB5(buffer: ArrayBuffer, errors: string[] = []): ParsedU
       towerName: cfg.towerName,
       unitNumber: String(unitNum),
       status,
+      statusLabel: statusRaw,
       priceList: price,
       aproximacionFha,
       clientName: client && client.length >= 3 ? client : null,

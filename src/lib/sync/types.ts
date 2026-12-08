@@ -16,6 +16,8 @@ export interface ParsedUnitStatus {
   towerName: string;
   unitNumber: string;
   status: RvUnitStatus;
+  /** The disponibilidad cell before it was mapped, when the parser kept it. */
+  statusLabel?: string | null;
   priceList: number | null;
   /** "Aproximacion - FHA" when that header is on the sheet. Null when it is not. */
   aproximacionFha?: number | null;
